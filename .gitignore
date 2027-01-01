@@ -1,33 +1,19 @@
 # Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*$py.class
+*.so
 .Python
 env/
 venv/
 ENV/
 bin/
 lib/
-include/
 
 # Environment variables
 .env
 
-# OS files
-.DS_Store
-Thumbs.db
-
-# IDEs
-.vscode/
-.idea/
-
-# Logs
-*.log
-
-# Local testing
-test_output.mp4
-output.mp4
+# Bot files
 *.mp4
 *.m3u8
-*.ts
+*.log
