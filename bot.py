@@ -3,279 +3,211 @@ import re
 import time
 import random
 import logging
-import asyncio
 from typing import Optional
 
 import requests
 from bs4 import BeautifulSoup
 import yt_dlp
 from telegram import Update
-from telegram.ext import (
-    Application, 
-    CommandHandler, 
-    MessageHandler, 
-    filters, 
-    ContextTypes
-)
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-# تنظیمات لاگینگ برای دیباگ راحت تر
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', 
-    level=logging.INFO
-)
+# تنظیم لاگینگ
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 
 class FilmnetDownloader:
     """
-    کلاس مخصوص دانلود از فیلیمو
-    با تمرکز بر روی استخراج لینک های HLS و محدود کردن کیفیت به 480p دقیق.
+    دانلودر اختصاصی فیلیمو با تمرکز بر کیفیت دقیق 480p
     """
     
     def __init__(self):
         self.session = requests.Session()
-        # User-Agent معمولی برای اینکه بلاک نشیم
         self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept-Language': 'fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': 'https://www.filimo.com/',
+            'Origin': 'https://www.filimo.com'
         })
 
     def get_episode_links(self, series_url: str) -> list[str]:
-        """
-        پیدا کردن تمام لینک قسمت های یک سریال در فیلیمو
-        """
         try:
-            logger.info(f"Fetching episodes from: {series_url}")
-            response = self.session.get(series_url, timeout=20)
-            response.raise_for_status()
+            res = self.session.get(series_url, timeout=15)
+            res.raise_for_status()
+            soup = BeautifulSoup(res.text, 'html.parser')
             
-            soup = BeautifulSoup(response.text, 'html.parser')
-            episode_links = []
+            episodes = []
+            for a in soup.find_all('a', href=True):
+                if '/episode/' in a['href'] or 'episodes' in a['href']:
+                    link = a['href']
+                    if not link.startswith('http'):
+                        link = f"https://www.filimo.com{link}"
+                    episodes.append(link)
             
-            # فیلیمو معمولا لینک قسمت ها رو داخل تگ a با href مشخص داره
-            # یا داخل لیست قسمت ها
-            links = soup.find_all('a', href=True)
-            for link in links:
-                href = link['href']
-                # تشخیص لینک قسمت: باید شامل episode باشد
-                if '/episode/' in href or 'episodes' in href:
-                    # تبدیل لینک نسبی به مطلق
-                    if not href.startswith('http'):
-                        href = f"https://www.filimo.com{href}"
-                    episode_links.append(href)
-            
-            # حذف تکراری ها و مرتب سازی (اختیاری)
-            unique_links = list(dict.fromkeys(episode_links))
-            logger.info(f"Found {len(unique_links)} episodes.")
-            return unique_links
-            
+            return list(dict.fromkeys(episodes)) # حذف تکراری
         except Exception as e:
             logger.error(f"Error fetching episodes: {e}")
             return []
 
     def extract_m3u8(self, episode_url: str) -> Optional[str]:
-        """
-        استخراج لینک m3u8 از صفحه یک قسمت
-        """
         try:
-            logger.info(f"Extracting m3u8 from: {episode_url}")
-            response = self.session.get(episode_url, timeout=20)
-            response.raise_for_status()
+            res = self.session.get(episode_url, timeout=15)
+            res.raise_for_status()
+            soup = BeautifulSoup(res.text, 'html.parser')
             
-            soup = BeautifulSoup(response.text, 'html.parser')
-            
-            # روش ۱: جستجو در اسکریپت ها
+            # جستجو در اسکریپت ها
             scripts = soup.find_all('script')
             for script in scripts:
                 if script.string and '.m3u8' in script.string:
-                    # الگوی دقیق برای پیدا کردن URL ها
                     matches = re.findall(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)', script.string)
-                    for match in matches:
-                        if match.startswith('http'):
-                            return match
-                    
-                    # گاهی اوقات لینک ها داخل آبجکت های JSON هستند
-                    json_match = re.search(r'"hls"\s*:\s*"([^"]+)"', script.string)
-                    if json_match:
-                        return json_match.group(1)
-
-            # روش ۲: جستجو در تگ video source
-            video_tag = soup.find('video')
-            if video_tag:
-                sources = video_tag.find_all('source')
-                for source in sources:
-                    src = source.get('src')
-                    if src and '.m3u8' in src:
-                        return src
+                    for m in matches:
+                        if m.startswith('http'):
+                            return m
+            
+            # جستجو در تگ video
+            video = soup.find('video')
+            if video:
+                for src in video.find_all('source'):
+                    s = src.get('src')
+                    if s and '.m3u8' in s:
+                        return s
                         
             return None
-
         except Exception as e:
             logger.error(f"Error extracting m3u8: {e}")
             return None
 
-    def download_and_convert(self, m3u8_url: str, output_file: str) -> bool:
+    def download_video(self, m3u8_url: str, output_path: str) -> bool:
         """
-        دانلود با yt-dlp و محدود کردن دقیق به کیفیت 480p
+        دانلود دقیق با کیفیت 480p
         """
-        try:
-            logger.info("Starting download...")
-            
-            # نکته کلیدی برای 480 دقیق:
-            # ما فرمتی رو میخوایم که ارتفاعش دقیقاً 480 باشه.
-            # اگر کیفیت 480 نباشه (مثلا 360 یا 720)، دانلود نمیشه.
-            ydl_opts = {
-                # فرمت: بهترین ویدیویی که ارتفاعش 480 هست + بهترین صدا
-                # علامت ! قبل از height یعنی "فقط همون مقدار دقیق"
-                'format': 'bestvideo[height=480]+bestaudio/best[height=480]',
-                'outtmpl': output_file,
-                'quiet': False,
-                'no_warnings': True,
-                'retries': 3,
-                'fragment_retries': 3,
-                # گاهی فیلیمو نیاز به referer داره
-                'http_headers': {
-                    'Referer': 'https://www.filimo.com/',
-                    'Origin': 'https://www.filimo.com'
-                }
+        ydl_opts = {
+            'format': 'bestvideo[height=480]+bestaudio/best[height=480]',
+            'outtmpl': output_path,
+            'quiet': True,
+            'no_warnings': True,
+            'retries': 3,
+            'fragment_retries': 3,
+            'http_headers': {
+                'Referer': 'https://www.filimo.com/',
+                'Origin': 'https://www.filimo.com'
             }
-            
+        }
+        
+        try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info_dict = ydl.extract_info(m3u8_url, download=True)
-                
+                ydl.download([m3u8_url])
             return True
-            
         except Exception as e:
-            logger.error(f"Download failed: {e}")
+            logger.error(f"Download error: {e}")
             return False
 
 
-class FilmnetBot:
+class FilmBot:
     def __init__(self):
+        # خواندن توکن از متغیرهای محیطی (Environment Variables)
+        # روی Railway باید حتماً BOT_TOKEN رو ست کنی
         self.token = os.getenv('BOT_TOKEN')
         if not self.token:
-            raise ValueError("BOT_TOKEN environment variable is not set")
+            raise ValueError("BOT_TOKEN is not set in environment variables!")
             
         self.app = Application.builder().token(self.token).build()
         
-        # ذخیره وضعیت کاربر
-        self.user_state = {}
+        # وضعیت کاربرها (اختیاری، برای مدیریت بهتر)
+        self.user_states = {}
         
-        # شناسه کانال (می تونی چندتا کانال هم داشته باشی با دیکشنری)
-        self.channel_id = None
+        # شناسه کانال پیش فرض (اگر ست نشد، در چت ارسال میکنه)
+        self.default_channel = os.getenv('CHANNEL_ID') 
         
         self.downloader = FilmnetDownloader()
-        
         self._setup_handlers()
         
     def _setup_handlers(self):
-        # دستورات
-        self.app.add_handler(CommandHandler('start', self.start_cmd))
-        self.app.add_handler(CommandHandler('help', self.help_cmd))
-        self.app.add_handler(CommandHandler('setchannel', self.set_channel_cmd))
+        self.app.add_handler(CommandHandler('start', self.start))
+        self.app.add_handler(CommandHandler('help', self.help))
+        self.app.add_handler(CommandHandler('setchannel', self.set_channel))
+        self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
         
-        # هندلر متن (برای دریافت لینک سریال)
-        self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
-        
-    async def start_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
-            "سلام! 👋\n"
-            "من ربات دانلود فیلم از فیلیمو هستم.\n\n"
-            "🔹 برای شروع، لینک سریال مورد نظرت رو بفرست.\n"
-            "🔹 برای تعیین کانال مقصد، دستور /setchannel رو بزن.\n\n"
-            "نکته: فقط کیفیت 480p دانلود میشه."
-        )
-        
-    async def help_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        await update.message.reply_text(
-            "📜 راهنما:\n"
-            "1. لینک سریال فیلیمو رو بفرستید.\n"
-            "2. ربات قسمت رندوم رو دانلود و ارسال میکنه.\n"
-            "3. با /setchannel آیدی کانال خودتون رو ست کنید."
+            "سلام! 🎬\n"
+            "من ربات دانلود فیلم از فیلیمو هستم.\n"
+            "🔹 لینک سریال رو بفرستید.\n"
+            "🔹 با /setchannel آیدی کانالتون رو ست کنید."
         )
 
-    async def set_channel_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        # گرفتن آیدی کانال از پیام بعدی یا مستقیم
-        # اینجا فرض میکنیم کاربر آیدی کانال رو میفرسته
-        # یا اگر کانال رو اد کرده، خودش آیدی رو میگیره (ساده سازی شده)
+    async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await update.message.reply_text("فقط لینک سریال رو بفرستید. فقط کیفیت 480p دانلود میشه.")
+
+    async def set_channel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
         if args:
-            self.channel_id = args[0]
-            await update.message.reply_text(f"آیدی کانال روی {self.channel_id} تنظیم شد.")
+            channel_id = args[0]
+            # ذخیره در حافظه یا دیتابیس (اینجا ساده شده)
+            self.default_channel = channel_id
+            await update.message.reply_text(f"آیدی کانال روی {channel_id} تنظیم شد.")
         else:
-            await update.message.reply_text("لطفا آیدی کانال رو بفرستید. مثال: @my_channel یا -1001234567890")
+            await update.message.reply_text("مثال: /setchannel @my_channel")
 
-    async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        user_id = update.effective_user.id
-        message_text = update.message.text.strip()
+    async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        text = update.message.text.strip()
         
-        # اگر کاربر در حالت انتظار برای کانال بود
-        if self.user_state.get(user_id) == 'waiting_for_channel':
-            self.channel_id = message_text
-            self.user_state[user_id] = None
-            await update.message.reply_text("آیدی کانال ثبت شد. حالا لینک سریال رو بفرست.")
-            return
-
-        # اگر لینک سریال فرستاده شد
-        if 'filimo.com' in message_text.lower():
-            await update.message.reply_text("🔍 در حال پردازش لینک...")
+        # اگر لینک فیلیمو بود
+        if 'filimo.com' in text.lower():
+            await update.message.reply_text("🔍 در حال پردازش...")
             
-            # پیدا کردن قسمت ها
-            episodes = self.downloader.get_episode_links(message_text)
-            
+            # 1. پیدا کردن قسمت ها
+            episodes = self.downloader.get_episode_links(text)
             if not episodes:
-                await update.message.reply_text("😕 قسمت هایی یافت نشد. لطفا لینک درست رو بفرست.")
+                await update.message.reply_text("😕 قسمت ی یافت نشد.")
                 return
             
-            # انتخاب رندوم
-            random_episode = random.choice(episodes)
-            await update.message.reply_text("🎬 قسمت تصادفی انتخاب شد. در حال دانلود...")
+            # 2. انتخاب رندوم
+            ep_link = random.choice(episodes)
+            await update.message.reply_text("🎬 قسمت تصادفی انتخاب شد. دانلود...")
             
-            # استخراج m3u8
-            m3u8_link = self.downloader.extract_m3u8(random_episode)
-            
-            if not m3u8_link:
-                await update.message.reply_text("😞 لینک استریم پیدا نشد. ممکنه DRM فعال باشه.")
+            # 3. استخراج M3U8
+            m3u8 = self.downloader.extract_m3u8(ep_link)
+            if not m3u8:
+                await update.message.reply_text("😞 لینک استریم پیدا نشد.")
                 return
             
-            # دانلود
-            file_path = f"{int(time.time())}.mp4"
-            success = self.downloader.download_and_convert(m3u8_link, file_path)
+            # 4. دانلود
+            filename = f"{int(time.time())}.mp4"
+            success = self.downloader.download_video(m3u8, filename)
             
             if not success:
-                await update.message.reply_text("😞 دانلود با کیفیت 480p انجام نشد. شاید اون قسمت کیفیت 480 نداشته باشه.")
-                if os.path.exists(file_path):
-                    os.remove(file_path)
+                await update.message.reply_text("😞 دانلود 480p انجام نشد (شاید کیفیت 480 نداشته باشه).")
+                if os.path.exists(filename):
+                    os.remove(filename)
                 return
             
-            # آپلود در کانال یا چت
-            await update.message.reply_text("⬆️ در حال آپلود...")
+            # 5. آپلود
+            await update.message.reply_text("⬆️ آپلود...")
             
             try:
-                target_chat = self.channel_id or update.effective_chat.id
+                # تعیین مقصد: اولویت با کانالی که ست شده، بعد چت خودکار
+                target_chat = self.default_channel or update.effective_chat.id
                 
-                with open(file_path, 'rb') as video:
-                    await self.app.bot.send_video(
+                with open(filename, 'rb') as vid:
+                    await update.message.bot.send_video(
                         chat_id=target_chat,
-                        video=video,
-                        caption=f"🎥 قسمت تصادفی از فیلیمو\n\n📺 درخواست شده توسط: {update.effective_user.first_name}"
+                        video=vid,
+                        caption=f"🎥 درخواست شما توسط ربات\n📺 کیفیت: 480p"
                     )
                 
-                # پاک کردن فایل محلی
-                os.remove(file_path)
-                await update.message.reply_text("تمام شد! 😉")
+                os.remove(filename)
+                await update.message.reply_text("تمام! 😉")
                 
             except Exception as e:
                 logger.error(f"Upload error: {e}")
-                await update.message.reply_text("خطا در آپلود.")
-                if os.path.exists(file_path):
-                    os.remove(file_path)
+                await update.message.reply_text("خطا در ارسال.")
+                if os.path.exists(filename):
+                    os.remove(filename)
 
     def run(self):
-        logger.info("Bot starting...")
+        logger.info("Starting Bot on Railway...")
         self.app.run_polling()
 
-
 if __name__ == '__main__':
-    bot = FilmnetBot()
+    bot = FilmBot()
     bot.run()
